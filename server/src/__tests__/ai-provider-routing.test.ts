@@ -131,40 +131,21 @@ describe("provider routing", () => {
       }).success,
     ).toBe(false);
   });
-  it("allows HTTP for private-network gateway endpoints, still requires HTTPS for public hosts", () => {
-    for (const baseUrl of [
-      "http://192.168.1.50:8080/v1",
-      "http://10.0.0.5:8000/v1",
-      "http://172.16.0.10:11434/v1",
-      "http://100.64.0.3:4000/v1",
-      "http://100.64.0.10:8080/v1",
-      "http://localhost:11434/v1",
-      "https://192.168.1.50:8080/v1",
-      "https://gateway.example/v1",
-    ]) {
-      expect(
-        aiProviderRoutingSchema.safeParse({
-          kind: "gateway",
-          protocol: "chat",
-          baseUrl,
-        }).success,
-        baseUrl,
-      ).toBe(true);
-    }
-    for (const baseUrl of [
-      "http://example.com/v1",
-      "http://169.254.169.254/latest/meta-data/",
-      "http://100.128.0.10:8080/v1",
-    ]) {
-      expect(
-        aiProviderRoutingSchema.safeParse({
-          kind: "gateway",
-          protocol: "chat",
-          baseUrl,
-        }).success,
-        baseUrl,
-      ).toBe(false);
-    }
+  it("still requires HTTPS for non-loopback gateway endpoints", () => {
+    expect(
+      aiProviderRoutingSchema.safeParse({
+        kind: "gateway",
+        protocol: "chat",
+        baseUrl: "http://192.168.1.50:8080/v1",
+      }).success,
+    ).toBe(false);
+    expect(
+      aiProviderRoutingSchema.safeParse({
+        kind: "gateway",
+        protocol: "chat",
+        baseUrl: "https://192.168.1.50:8080/v1",
+      }).success,
+    ).toBe(true);
   });
   it("rejects unsupported protocols and excluded remote adapters", () => {
     const routing = aiProviderRoutingSchema.parse({

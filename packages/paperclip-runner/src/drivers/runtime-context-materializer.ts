@@ -490,6 +490,26 @@ async function readSourceCodexAuth(sourceAuth: string): Promise<Buffer | null> {
   }
 }
 
+/** Private-network hosts may use plain HTTP; public hosts require HTTPS. Mirrors the
+ *  connection schema's isPrivateNetworkHost (RFC1918, CGNAT, loopback, ULA). */
+export function isPrivateNetworkHost(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  if (normalized === "localhost" || normalized === "[::1]") return true;
+  const match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  if (match) {
+    const octets = match.slice(1).map(Number);
+    if (octets.some((octet) => octet < 0 || octet > 255)) return false;
+    const [a, b] = octets;
+    if (a === 127 || a === 10) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (normalized === "[fd00:ec2::254]") return false;
+  return /^\[f[cd][0-9a-f]{2}:[0-9a-f:]+\]$/.test(normalized);
+}
+
 /** Copy only Paperclip's value-free provider projection, never host tools or hooks. */
 async function managedCodexProviderConfig(sourceHome?: string | null): Promise<string> {
   if (!sourceHome?.trim()) return "";
@@ -507,7 +527,7 @@ async function managedCodexProviderConfig(sourceHome?: string | null): Promise<s
   }
   const url = new URL(provider.base_url);
   if (url.username || url.password || url.search || url.hash
-    || (url.protocol !== "https:" && !(url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))) {
+    || (url.protocol !== "https:" && !(url.protocol === "http:" && isPrivateNetworkHost(url.hostname)))) {
     throw new Error("Invalid managed Codex provider URL");
   }
   return `model_provider = "paperclip"\n[model_providers.paperclip]\nname = "Paperclip connection"\nbase_url = ${JSON.stringify(provider.base_url)}\nwire_api = "responses"\nrequires_openai_auth = false\n${provider.env_key ? 'env_key = "PAPERCLIP_AI_PROVIDER_KEY"\n' : ""}${isOpenRouterUrl(provider.base_url) ? openRouterCodexHeaders() : ""}`;

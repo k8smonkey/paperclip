@@ -177,12 +177,18 @@ export const aiProviderRoutingSchema = z
             invalid(
               "A local endpoint must use localhost, a loopback address, or a private network address.",
             );
-        } else if (url.protocol !== "https:" && !isPrivateNetworkHost(url.hostname)) {
+        } else if (route.kind === "litellm") {
+          // The DGX LiteLLM proxy is a private-network service; plain HTTP
+          // is allowed for private-network hosts only.
+          if (url.protocol !== "https:" && !isPrivateNetworkHost(url.hostname)) {
+            throw new Error();
+          }
+        } else if (url.protocol !== "https:" && !isLoopbackHost(url.hostname)) {
           throw new Error();
         }
       } catch {
         invalid(
-          "Enter an HTTPS base URL for public hosts, or an HTTP base URL for a private-network host, without credentials, query parameters, or a fragment.",
+          "Enter an HTTPS base URL without credentials, query parameters, or a fragment. Local and LiteLLM endpoints may use HTTP on private-network hosts; gateways may use HTTP on loopback.",
         );
       }
     }

@@ -25,6 +25,7 @@ import {
   type NativeRuntimeContextSnapshot,
 } from "../contracts/runtime-context.js";
 import {
+  isPrivateNetworkHost,
   materializeNativeRuntimeSkills,
   prepareIsolatedCodexRecoveryHome,
   prepareIsolatedCodexHome,
@@ -617,5 +618,39 @@ requires_openai_auth = false
     expect(
       (await readdir(dirname(failedHome))).filter((entry) => entry.startsWith(".paperclip-skills-staging-")),
     ).toEqual([]);
+  });
+});
+
+describe("isPrivateNetworkHost (managed Codex provider URL gate)", () => {
+  it.each([
+    "localhost",
+    "127.0.0.1",
+    "[::1]",
+    "10.0.0.5",
+    "172.16.0.10",
+    "172.31.255.254",
+    "192.168.1.50",
+    "100.64.0.3",
+    "100.127.0.10",
+    "[fd00::1]",
+    "[fd12:3456:789a::]",
+  ])("allows private-network host %s", (hostname) => {
+    expect(isPrivateNetworkHost(hostname)).toBe(true);
+  });
+  it.each([
+    "example.com",
+    "100.128.0.10",
+    "100.63.0.10",
+    "169.254.169.254",
+    "172.15.0.1",
+    "172.32.0.1",
+    "192.168.1.256",
+    "0.0.0.0",
+    "[fd00:ec2::254]",
+    "[fe80::1]",
+    "[::ffff:169.254.169.254]",
+    "model-server.local",
+  ])("rejects non-private host %s", (hostname) => {
+    expect(isPrivateNetworkHost(hostname)).toBe(false);
   });
 });
