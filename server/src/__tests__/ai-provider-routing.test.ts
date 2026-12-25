@@ -88,6 +88,8 @@ describe("provider routing", () => {
     "http://172.16.0.10:11434/v1",
     "http://172.31.255.254:8080/v1",
     "http://192.168.1.50:8080/v1",
+    "http://100.64.0.3:4000/v1",
+    "http://100.100.100.200/latest/meta-data/",
     "https://192.168.1.50:8080/v1",
     "http://[fd00::1]:8080/v1",
     "http://[fd12:3456:789a::]:8080/v1",
@@ -106,8 +108,7 @@ describe("provider routing", () => {
     "https://example.com/v1",
     "http://169.254.169.254/latest/meta-data/",
     "https://169.254.169.254/",
-    "http://100.100.100.200/latest/meta-data/",
-    "http://100.64.0.10:8080/v1",
+    "http://100.128.0.10:8080/v1",
     "http://[fd00:ec2::254]/latest/meta-data/",
     "http://[fe80::1]:8080/v1",
     "http://[::ffff:169.254.169.254]/v1",
@@ -133,6 +134,8 @@ describe("provider routing", () => {
       "http://192.168.1.50:8080/v1",
       "http://10.0.0.5:8000/v1",
       "http://172.16.0.10:11434/v1",
+      "http://100.64.0.3:4000/v1",
+      "http://100.64.0.10:8080/v1",
       "http://localhost:11434/v1",
       "https://192.168.1.50:8080/v1",
       "https://gateway.example/v1",
@@ -149,7 +152,7 @@ describe("provider routing", () => {
     for (const baseUrl of [
       "http://example.com/v1",
       "http://169.254.169.254/latest/meta-data/",
-      "http://100.64.0.10:8080/v1",
+      "http://100.128.0.10:8080/v1",
     ]) {
       expect(
         aiProviderRoutingSchema.safeParse({
