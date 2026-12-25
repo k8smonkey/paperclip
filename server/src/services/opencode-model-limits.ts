@@ -194,7 +194,7 @@ export async function resolveOpenCodeModelLimits(input: {
   const modelId = stripProviderPrefix(input.model);
   if (
     input.baseUrl
-    && (input.route.kind === "gateway" || input.route.kind === "local" || input.route.kind === "youcom-inference")
+    && (input.route.kind === "gateway" || input.route.kind === "litellm" || input.route.kind === "local" || input.route.kind === "youcom-inference")
   ) {
     const gatewayLimits = await fetchGatewayModelLimits({
       baseUrl: input.baseUrl,

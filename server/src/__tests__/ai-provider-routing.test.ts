@@ -7,6 +7,8 @@ import {
   boundlessApiOrigin,
   createAiConnectionSchema,
   isAiConnectionCompatible,
+  isAiRoutingCompatible,
+  aiRoutingBaseUrl,
 } from "@paperclipai/shared";
 import { loadYouComModels, validateAiApiKey } from "../services/ai-api-key-test.js";
 import { managedProviderRouting } from "../services/ai-provider-routing.js";
@@ -591,5 +593,57 @@ describe("Microsoft Foundry routing", () => {
     expect(
       aiRoutingModel(routing, "pi_local", "paperclip/custom-deployment"),
     ).toBe("paperclip/custom-deployment");
+  });
+});
+describe("DGX LiteLLM routing", () => {
+  const dgx = {
+    kind: "litellm" as const,
+    protocol: "chat" as const,
+    auth: "bearer" as const,
+    baseUrl: "http://100.64.0.3:4000",
+  };
+  it("accepts private-network HTTP and public HTTPS base URLs", () => {
+    expect(aiProviderRoutingSchema.safeParse(dgx).success).toBe(true);
+    expect(aiProviderRoutingSchema.safeParse({ ...dgx, baseUrl: "http://100.64.0.3:4000/v1" }).success).toBe(true);
+    expect(aiProviderRoutingSchema.safeParse({ ...dgx, baseUrl: "https://litellm.example/v1" }).success).toBe(true);
+  });
+  it.each([
+    { ...dgx, baseUrl: undefined },
+    { ...dgx, baseUrl: "http://litellm.example/v1" },
+    { ...dgx, baseUrl: "http://user:pass@100.64.0.3:4000" },
+    { ...dgx, auth: "api_key" as const },
+    { ...dgx, auth: "none" as const },
+    { ...dgx, protocol: "responses" as const },
+    { ...dgx, protocol: "messages" as const },
+  ])("rejects invalid litellm routing %j", (route) => {
+    expect(aiProviderRoutingSchema.safeParse(route).success).toBe(false);
+  });
+  it("is compatible with every harness that speaks a wire format LiteLLM serves", () => {
+    for (const harness of ["claude_local", "codex_local", "opencode_local", "hermes_local"]) {
+      expect(isAiRoutingCompatible(dgx, harness), harness).toBe(true);
+    }
+    for (const harness of ["pi_local", "grok_local", "gemini_local", "unsupported"]) {
+      expect(isAiRoutingCompatible(dgx, harness), harness).toBe(false);
+    }
+  });
+  it("projects the bare origin for Claude and /v1 for OpenAI-style harnesses", () => {
+    expect(aiRoutingBaseUrl(dgx, "claude_local")).toBe("http://100.64.0.3:4000");
+    expect(aiRoutingBaseUrl(dgx, "codex_local")).toBe("http://100.64.0.3:4000/v1");
+    expect(aiRoutingBaseUrl(dgx, "opencode_local")).toBe("http://100.64.0.3:4000/v1");
+    // A /v1-suffixed entry normalizes to the same projections.
+    const suffixed = { ...dgx, baseUrl: "http://100.64.0.3:4000/v1/" };
+    expect(aiRoutingBaseUrl(suffixed, "claude_local")).toBe("http://100.64.0.3:4000");
+    expect(aiRoutingBaseUrl(suffixed, "hermes_local")).toBe("http://100.64.0.3:4000/v1");
+  });
+  it("projects Codex to a responses wire API against the LiteLLM base", () => {
+    const routed = managedProviderRouting(dgx, "codex_local", "sk-test", "dgx-vllm/meta-models/Muse-Glimmer-1.5-30B-NVFP4");
+    expect(routed.codexConfig).toContain('base_url = "http://100.64.0.3:4000/v1"');
+    expect(routed.codexConfig).toContain('wire_api = "responses"');
+    expect(routed.env.PAPERCLIP_AI_PROVIDER_KEY).toBe("sk-test");
+  });
+  it("projects Claude to the bare origin with ANTHROPIC_BASE_URL", () => {
+    const routed = managedProviderRouting(dgx, "claude_local", "sk-test", "dgx-vllm/Qwen/Qwen4-35B-A3B-FP8");
+    expect(routed.env.ANTHROPIC_BASE_URL).toBe("http://100.64.0.3:4000");
+    expect(routed.env.ANTHROPIC_AUTH_TOKEN).toBe("sk-test");
   });
 });

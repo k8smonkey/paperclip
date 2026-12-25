@@ -196,6 +196,12 @@ const providers = [
     description: "A model server in the agent’s environment",
     advanced: true,
   },
+  {
+    id: "litellm",
+    name: "DGX LiteLLM",
+    description: "LiteLLM proxy on the DGX — one connection for Codex, Claude, OpenCode, and Hermes agents",
+    advanced: true,
+  },
 ] as const;
 type ProviderChoice = (typeof providers)[number]["id"] | "github";
 
@@ -244,6 +250,7 @@ export function AiProviderSetup({
   const [provider, setProvider] = useState<ProviderChoice | undefined>(
     reconnect
       ? reconnect.routing?.kind === "gateway" ||
+        reconnect.routing?.kind === "litellm" ||
         reconnect.routing?.kind === "local" ||
         reconnect.routing?.kind === "bedrock" ||
         reconnect.routing?.kind === "youcom-inference" ||
@@ -304,7 +311,7 @@ export function AiProviderSetup({
     : isPluginProvider ||
       youCom ||
       isMicrosoftFoundry ||
-      ["openrouter", "boundless", "bedrock", "gateway", "local"].includes(
+      ["openrouter", "boundless", "bedrock", "gateway", "litellm", "local"].includes(
         provider ?? "",
       );
   const effectiveProtocol = selectedPlugin?.protocol ?? (reconnect?.routing?.kind === "plugin" ? reconnect.routing.protocol : protocol);
@@ -315,7 +322,7 @@ export function AiProviderSetup({
         : "openai"
       : provider === "bedrock"
         ? "anthropic"
-        : youCom || provider === "boundless" || isMicrosoftFoundry
+        : youCom || provider === "boundless" || provider === "litellm" || isMicrosoftFoundry
           ? "openai"
           : provider === "gateway" || provider === "local"
             ? protocol === "messages"
@@ -383,13 +390,13 @@ export function AiProviderSetup({
           : reconnect?.routing ??
             aiProviderRoutingSchema.parse({
               kind: provider,
-              protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" ? "chat" : protocol,
-              auth: provider === "openrouter" || youCom || provider === "boundless" ? "bearer" : auth,
+              protocol: provider === "bedrock" ? "bedrock" : youCom || provider === "boundless" || provider === "litellm" ? "chat" : protocol,
+              auth: provider === "openrouter" || youCom || provider === "boundless" || provider === "litellm" ? "bearer" : auth,
               ...(provider === "bedrock"
                 ? { region }
                 : provider === "boundless"
                   ? { region: region === "eu" ? "eu" : "us" }
-                  : provider === "gateway" || provider === "local"
+                  : provider === "gateway" || provider === "litellm" || provider === "local"
                     ? { baseUrl }
                     : {}),
               models: parsedModels,
@@ -427,6 +434,7 @@ export function AiProviderSetup({
       if (id === "boundless") setRegion("us");
       else if (id === "bedrock") setRegion("us-east-1");
       else if (id === "microsoft-foundry") setFoundryState(initialMicrosoftFoundryFormState());
+      else if (id === "litellm") setBaseUrl("http://100.64.0.3:4000");
     }
     setStep("connect");
     setApiKey("");
@@ -602,7 +610,7 @@ export function AiProviderSetup({
                   ) : (
                     <Sparkles />
                   )
-                ) : provider === "gateway" ? (
+                ) : provider === "gateway" || provider === "litellm" ? (
                   <Network />
                 ) : provider === "local" ? (
                   <Monitor />
@@ -610,7 +618,7 @@ export function AiProviderSetup({
                   <AppLogo name={label} brandKey={aiConnectionCatalogSlug(provider!)} />
                 ),
               }}
-              mode={isPluginProvider || provider === "gateway" || provider === "local" ? "advanced" : "api"}
+              mode={isPluginProvider || provider === "gateway" || provider === "litellm" || provider === "local" ? "advanced" : "api"}
               onOtherModels={cancel}
             />
           )}
@@ -638,7 +646,7 @@ export function AiProviderSetup({
               )}
             </div>
           )}
-          {(provider === "gateway" || provider === "local") && (
+          {(provider === "gateway" || provider === "litellm" || provider === "local") && (
             <>
               <label className="block space-y-2 text-xs text-muted-foreground">
                 Provider URL
@@ -647,13 +655,17 @@ export function AiProviderSetup({
                   placeholder={
                     provider === "local"
                       ? "http://localhost:11434/v1"
-                      : "https://gateway.example.com/v1"
+                      : provider === "litellm"
+                        ? "http://100.64.0.3:4000"
+                        : "https://gateway.example.com/v1"
                   }
                   value={baseUrl}
                   onChange={(e) => setBaseUrl(e.target.value)}
                   disabled={Boolean(reconnect)}
                 />
               </label>
+              {/* LiteLLM serves every wire format; the harness picks it at runtime. */}
+              {(provider === "gateway" || provider === "local") && (
               <label className="block space-y-2 text-xs text-muted-foreground">
                 API format
                 <Select
@@ -681,6 +693,7 @@ export function AiProviderSetup({
                   </SelectContent>
                 </Select>
               </label>
+              )}
             </>
           )}
           {provider === "bedrock" && (
@@ -738,7 +751,7 @@ export function AiProviderSetup({
               }}
             />
           )}
-          {!isPluginProvider && !isMicrosoftFoundry && provider !== "openrouter" && provider !== "boundless" && !youCom && (
+          {!isPluginProvider && !isMicrosoftFoundry && provider !== "openrouter" && provider !== "boundless" && provider !== "litellm" && !youCom && (
             <label className="block space-y-2 text-xs text-muted-foreground">
               Authentication
               <Select

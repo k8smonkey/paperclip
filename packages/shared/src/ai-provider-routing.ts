@@ -61,6 +61,7 @@ export const aiProviderRoutingSchema = z
       "youcom-inference",
       "microsoft-foundry",
       "gateway",
+      "litellm",
       "local",
       "plugin",
     ]),
@@ -139,6 +140,13 @@ export const aiProviderRoutingSchema = z
     } else if (route.foundry) {
       invalid("Microsoft Foundry settings require kind 'microsoft-foundry'.");
     }
+    if (route.kind === "litellm") {
+      // LiteLLM serves all three wire protocols (responses/messages/chat), so
+      // the harness picks the format at runtime; the stored protocol is a
+      // placeholder. A base URL is required and auth is a bearer API key.
+      if (!route.baseUrl || route.auth !== "bearer" || route.protocol !== "chat")
+        invalid("DGX LiteLLM requires a base URL and a bearer API key; the wire format is chosen by the agent harness.");
+    }
     if (route.kind === "plugin") {
       if (!route.pluginKey || route.baseUrl || route.region || route.auth !== "bearer" || route.protocol === "bedrock") {
         invalid("Plugin AI providers require a plugin key, non-Bedrock protocol, and bearer runtime auth.");
@@ -153,7 +161,7 @@ export const aiProviderRoutingSchema = z
       invalid("OpenRouter uses its official endpoint and an API key.");
     if (route.auth === "api_key" && route.protocol !== "messages")
       invalid("API-key header authentication requires Anthropic Messages.");
-    if (route.kind === "gateway" || route.kind === "local") {
+    if (route.kind === "gateway" || route.kind === "litellm" || route.kind === "local") {
       try {
         const url = new URL(route.baseUrl ?? "");
         if (
@@ -240,6 +248,11 @@ export function isAiRoutingCompatible(
       "pi_local",
       "hermes_local",
     ].includes(harness);
+  // LiteLLM serves responses/messages/chat, so every harness that speaks one
+  // of those wire formats can use the same connection. pi_local is excluded:
+  // managedProviderRouting has no pi projection for this kind.
+  if (route.kind === "litellm")
+    return ["claude_local", "codex_local", "opencode_local", "hermes_local"].includes(harness);
   const protocolCompatible =
     route.protocol === "responses"
       ? harness === "codex_local"
@@ -265,6 +278,13 @@ export function aiRoutingBaseUrl(
   }
   if (route.kind === "youcom-inference") {
     return harness === "claude_local" ? YOUCOM_API_ORIGIN : `${YOUCOM_API_ORIGIN}/v1`;
+  }
+  if (route.kind === "litellm") {
+    // Normalize to the proxy root, then append /v1 for harnesses that speak
+    // OpenAI-style paths. Claude Code appends /v1/messages itself, so it
+    // needs the bare origin (same split as openrouter/boundless).
+    const root = (route.baseUrl ?? "").replace(/\/+$/, "").replace(/\/v1$/, "");
+    return harness === "claude_local" ? root : `${root}/v1`;
   }
   if (route.kind === "microsoft-foundry") {
     if (route.baseUrl) return route.baseUrl.replace(/\/+$/, "");
@@ -316,7 +336,7 @@ export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProvi
 
 /** Direct catalog setup presets; legacy gateway links still open their existing setup. */
 export function aiProviderSetupPreset(source: string | null): {
-  provider: "openrouter" | "bedrock" | "boundless" | "youcom-inference" | "microsoft-foundry" | "gateway" | "local" | "google";
+  provider: "openrouter" | "bedrock" | "boundless" | "youcom-inference" | "microsoft-foundry" | "gateway" | "litellm" | "local" | "google";
   protocol?: AiProviderRouting["protocol"];
   label?: string;
 } | undefined {
@@ -328,6 +348,7 @@ export function aiProviderSetupPreset(source: string | null): {
     case "google":
     case "google-ai":
       return { provider: "google", label: "Antigravity" };
+    case "litellm": return { provider: "litellm", label: "DGX LiteLLM" };
     case "openrouter": case "bedrock": case "boundless": case "youcom-inference": case "microsoft-foundry": case "gateway": case "local": return { provider: source };
     default: return undefined;
   }
