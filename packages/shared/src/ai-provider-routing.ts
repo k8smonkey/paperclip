@@ -167,12 +167,12 @@ export const aiProviderRoutingSchema = z
             invalid(
               "A local endpoint must use localhost, a loopback address, or a private network address.",
             );
-        } else if (url.protocol !== "https:" && !isLoopbackHost(url.hostname)) {
+        } else if (url.protocol !== "https:" && !isPrivateNetworkHost(url.hostname)) {
           throw new Error();
         }
       } catch {
         invalid(
-          "Enter an HTTPS base URL without credentials, query parameters, or a fragment. Local endpoints may use HTTP.",
+          "Enter an HTTPS base URL for public hosts, or an HTTP base URL for a private-network host, without credentials, query parameters, or a fragment.",
         );
       }
     }
