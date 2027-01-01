@@ -145,6 +145,43 @@ export async function isAgentPositivelyLowTrust(
 }
 
 /**
+ * Returns true if any non-archived team in `teamIds` has at least one active
+ * agent member that is not positively `low_trust_review`.
+ */
+export async function teamContainsStandardTrustAgents(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  teamIds: readonly string[],
+): Promise<boolean> {
+  const uniqueTeamIds = [...new Set(teamIds.filter(isCanonicalUuid))];
+  if (uniqueTeamIds.length === 0 || typeof db?.select !== "function") return false;
+
+  const teamAgentRows = await db
+    .select({ subjectId: teamMembers.subjectId })
+    .from(teamMembers)
+    .innerJoin(
+      teams,
+      and(
+        eq(teams.id, teamMembers.teamId),
+        eq(teams.companyId, teamMembers.companyId),
+        isNull(teams.archivedAt),
+      ),
+    )
+    .where(
+      and(
+        eq(teamMembers.companyId, companyId),
+        inUuidArray(teamMembers.teamId, uniqueTeamIds),
+        eq(teamMembers.subjectType, "agent"),
+      ),
+    );
+  const agentIds = [...new Set(teamAgentRows.map((row) => row.subjectId))];
+  if (agentIds.length === 0) return false;
+
+  const lowTrustMap = await areAgentsPositivelyLowTrust(db, companyId, agentIds);
+  return agentIds.some((agentId) => !lowTrustMap.get(agentId));
+}
+
+/**
  * Resolves whether the acting principal is running under `low_trust_review` across
  * all policy sources (agent, project, issue, and run). Non-agent actors return `false`.
  * Invalid/denied trust policies fail closed with 403.
@@ -610,7 +647,7 @@ export async function assertLowTrustTaskWriteAllowed(
     })
     .from(issues)
     .where(and(eq(issues.id, issue.id), eq(issues.companyId, companyId)));
-  const [liveIssue] = options?.lockForUpdate ? await liveQuery.for("update") : await liveQuery;
+  const [liveIssue] = options?.lockForUpdate ? await liveQuery.for("no key update") : await liveQuery;
 
   if (!liveIssue) return;
 
@@ -1348,6 +1385,257 @@ export async function findPrivateSubtreeIssueIdsForProjects(
 }
 
 /**
+ * Finds all issue IDs directly in `channelIds` plus all of their private descendants.
+ */
+export async function findPrivateSubtreeIssueIdsForChannels(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  channelIds: readonly string[],
+): Promise<string[]> {
+  const uniqueChannelIds = [...new Set(channelIds.filter((id): id is string => Boolean(id)))];
+  if (uniqueChannelIds.length === 0) return [];
+  const rows = await db
+    .select({ id: issues.id })
+    .from(issues)
+    .where(
+      inArray(
+        issues.id,
+        sql`(
+          with recursive descendants as (
+            select i.id
+            from issues i
+            where i.company_id = ${companyId}
+              and i.channel_id = any(${sql.param(uniqueChannelIds)}::uuid[])
+            union
+            select i.id
+            from issues i
+            join descendants p
+              on i.privacy_parent_issue_id = p.id or i.parent_id = p.id
+            where i.company_id = ${companyId}
+              and (i.visibility = 'private' or i.privacy_root_issue_id is not null)
+          )
+          select id from descendants
+        )`,
+      ),
+    );
+  return rows.map((row) => row.id);
+}
+
+/**
+ * Finds all private issues (and their private descendants) exposed to `teamId` via
+ * team-owned/shared private projects, team-owned/shared private channels, or team
+ * issue access grants.
+ */
+export async function findPrivateSubtreeIssueIdsForTeamExposure(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  teamId: string,
+): Promise<string[]> {
+  if (!isCanonicalUuid(teamId)) return [];
+  const [ownedPrivateProjects, sharedPrivateProjects, ownedPrivateChannels, sharedPrivateChannels, teamGrantedIssues] =
+    await Promise.all([
+      db
+        .select({ id: projects.id })
+        .from(projects)
+        .where(
+          and(
+            eq(projects.companyId, companyId),
+            eq(projects.ownerTeamId, teamId),
+            eq(projects.visibility, "private"),
+          ),
+        ),
+      db
+        .select({ projectId: projectAccessMembers.projectId })
+        .from(projectAccessMembers)
+        .innerJoin(
+          projects,
+          and(
+            eq(projects.id, projectAccessMembers.projectId),
+            eq(projects.companyId, projectAccessMembers.companyId),
+            eq(projects.visibility, "private"),
+          ),
+        )
+        .where(
+          and(
+            eq(projectAccessMembers.companyId, companyId),
+            eq(projectAccessMembers.subjectType, "team"),
+            eq(projectAccessMembers.subjectId, teamId),
+          ),
+        ),
+      db
+        .select({ id: channels.id })
+        .from(channels)
+        .where(
+          and(
+            eq(channels.companyId, companyId),
+            eq(channels.ownerTeamId, teamId),
+            eq(channels.visibility, "private"),
+          ),
+        ),
+      db
+        .select({ channelId: channelAccessMembers.channelId })
+        .from(channelAccessMembers)
+        .innerJoin(
+          channels,
+          and(
+            eq(channels.id, channelAccessMembers.channelId),
+            eq(channels.companyId, channelAccessMembers.companyId),
+            eq(channels.visibility, "private"),
+          ),
+        )
+        .where(
+          and(
+            eq(channelAccessMembers.companyId, companyId),
+            eq(channelAccessMembers.subjectType, "team"),
+            eq(channelAccessMembers.subjectId, teamId),
+          ),
+        ),
+      db
+        .select({ issueId: issueAccessGrants.issueId })
+        .from(issueAccessGrants)
+        .innerJoin(
+          issues,
+          and(eq(issues.id, issueAccessGrants.issueId), eq(issues.companyId, companyId)),
+        )
+        .where(
+          and(
+            eq(issueAccessGrants.subjectType, "team"),
+            eq(issueAccessGrants.subjectId, teamId),
+            isNull(issueAccessGrants.revokedAt),
+          ),
+        ),
+    ]);
+
+  const projectIds = [
+    ...new Set([
+      ...ownedPrivateProjects.map((row) => row.id),
+      ...sharedPrivateProjects.map((row) => row.projectId),
+    ]),
+  ];
+  const channelIds = [
+    ...new Set([
+      ...ownedPrivateChannels.map((row) => row.id),
+      ...sharedPrivateChannels.map((row) => row.channelId),
+    ]),
+  ];
+  const rootIssueIds = [...new Set(teamGrantedIssues.map((row) => row.issueId))];
+
+  const [projectIssues, channelIssues, grantedIssues] = await Promise.all([
+    findPrivateSubtreeIssueIdsForProjects(db, companyId, projectIds),
+    findPrivateSubtreeIssueIdsForChannels(db, companyId, channelIds),
+    findPrivateSubtreeIssueIdsForRoots(db, companyId, rootIssueIds),
+  ]);
+  return [...new Set([...projectIssues, ...channelIssues, ...grantedIssues])];
+}
+
+/**
+ * Finds all private issues (and their private descendants) readable by `agentId` via
+ * direct issue grants, private project memberships, private channel memberships/creation,
+ * or current assignment (used when an agent is upgraded from low-trust to standard trust).
+ */
+export async function findPrivateSubtreeIssueIdsForAgentExposure(
+  db: LowTrustPrivacyDb,
+  companyId: string,
+  agentId: string,
+): Promise<string[]> {
+  if (!isCanonicalUuid(agentId)) return [];
+  const [grantedIssues, assignedIssues, privateProjectMembers, createdPrivateChannels, privateChannelMembers] =
+    await Promise.all([
+      db
+        .select({ issueId: issueAccessGrants.issueId })
+        .from(issueAccessGrants)
+        .innerJoin(
+          issues,
+          and(eq(issues.id, issueAccessGrants.issueId), eq(issues.companyId, companyId)),
+        )
+        .where(
+          and(
+            eq(issueAccessGrants.subjectType, "agent"),
+            eq(issueAccessGrants.subjectId, agentId),
+            isNull(issueAccessGrants.revokedAt),
+          ),
+        ),
+      db
+        .select({ id: issues.id })
+        .from(issues)
+        .where(
+          and(
+            eq(issues.companyId, companyId),
+            eq(issues.assigneeAgentId, agentId),
+            sql`(${issues.visibility} = 'private' or ${issues.privacyRootIssueId} is not null)`,
+          ),
+        ),
+      db
+        .select({ projectId: projectAccessMembers.projectId })
+        .from(projectAccessMembers)
+        .innerJoin(
+          projects,
+          and(
+            eq(projects.id, projectAccessMembers.projectId),
+            eq(projects.companyId, projectAccessMembers.companyId),
+            eq(projects.visibility, "private"),
+          ),
+        )
+        .where(
+          and(
+            eq(projectAccessMembers.companyId, companyId),
+            eq(projectAccessMembers.subjectType, "agent"),
+            eq(projectAccessMembers.subjectId, agentId),
+          ),
+        ),
+      db
+        .select({ id: channels.id })
+        .from(channels)
+        .where(
+          and(
+            eq(channels.companyId, companyId),
+            eq(channels.createdByAgentId, agentId),
+            eq(channels.visibility, "private"),
+          ),
+        ),
+      db
+        .select({ channelId: channelAccessMembers.channelId })
+        .from(channelAccessMembers)
+        .innerJoin(
+          channels,
+          and(
+            eq(channels.id, channelAccessMembers.channelId),
+            eq(channels.companyId, channelAccessMembers.companyId),
+            eq(channels.visibility, "private"),
+          ),
+        )
+        .where(
+          and(
+            eq(channelAccessMembers.companyId, companyId),
+            eq(channelAccessMembers.subjectType, "agent"),
+            eq(channelAccessMembers.subjectId, agentId),
+          ),
+        ),
+    ]);
+
+  const rootIssueIds = [
+    ...new Set([
+      ...grantedIssues.map((row) => row.issueId),
+      ...assignedIssues.map((row) => row.id),
+    ]),
+  ];
+  const projectIds = [...new Set(privateProjectMembers.map((row) => row.projectId))];
+  const channelIds = [
+    ...new Set([
+      ...createdPrivateChannels.map((row) => row.id),
+      ...privateChannelMembers.map((row) => row.channelId),
+    ]),
+  ];
+
+  const [projectIssues, channelIssues, directIssues] = await Promise.all([
+    findPrivateSubtreeIssueIdsForProjects(db, companyId, projectIds),
+    findPrivateSubtreeIssueIdsForChannels(db, companyId, channelIds),
+    findPrivateSubtreeIssueIdsForRoots(db, companyId, rootIssueIds),
+  ]);
+  return [...new Set([...projectIssues, ...channelIssues, ...directIssues])];
+}
+
+/**
  * Finds all positively low-trust assignees on `rootIssueId` and its private descendants.
  */
 export async function findLowTrustAssigneesInSubtree(
@@ -1512,10 +1800,34 @@ export async function autoUnassignLowTrustAssignees(
 }
 
 /**
- * Returns true if a record database is readable by any standard-trust agent:
+ * Returns true if a record database permission row grants ANY capability
+ * (read, create, update, delete, or manage_schema).
+ *
+ * All five capabilities create standard-trust exposure on a low-trust database:
+ * `canRead` reads directly, `canManageSchema` can open the database or grant read,
+ * and write/upsert endpoints return record payloads.
+ */
+export function recordPermissionRowGrantsStandardTrustExposure(row: {
+  canRead: boolean;
+  canCreate?: boolean;
+  canUpdate?: boolean;
+  canDelete?: boolean;
+  canManageSchema?: boolean;
+}): boolean {
+  return (
+    row.canRead ||
+    Boolean(row.canCreate) ||
+    Boolean(row.canUpdate) ||
+    Boolean(row.canDelete) ||
+    Boolean(row.canManageSchema)
+  );
+}
+
+/**
+ * Returns true if a record database is accessible by any standard-trust agent:
  * - `database.accessMode !== "restricted"`, OR
- * - any permission row with `canRead` has `principalType === "agent"` and `!isAgentPositivelyLowTrust`, OR
- * - any permission row with `canRead` has `principalType === "role"` and
+ * - any permission row granting any capability has `principalType === "agent"` and `!isAgentPositivelyLowTrust`, OR
+ * - any permission row granting any capability has `principalType === "role"` and
  *   `!HUMAN_ONLY_RECORD_ROLES.has(row.principalId.toLowerCase())`.
  */
 export async function hasStandardTrustAgentReaderOnDatabase(
@@ -1526,12 +1838,16 @@ export async function hasStandardTrustAgentReaderOnDatabase(
     principalType: string;
     principalId: string;
     canRead: boolean;
+    canCreate?: boolean;
+    canUpdate?: boolean;
+    canDelete?: boolean;
+    canManageSchema?: boolean;
   }>,
 ): Promise<boolean> {
   if (database.accessMode !== "restricted") return true;
 
-  const readableRows = permissionRows.filter((row) => row.canRead);
-  for (const row of readableRows) {
+  const exposedRows = permissionRows.filter(recordPermissionRowGrantsStandardTrustExposure);
+  for (const row of exposedRows) {
     if (
       row.principalType === "role" &&
       !HUMAN_ONLY_RECORD_ROLES.has(row.principalId.toLowerCase())
@@ -1542,11 +1858,14 @@ export async function hasStandardTrustAgentReaderOnDatabase(
 
   const directlyDeniedAgentIds = new Set<string>(
     permissionRows
-      .filter((row) => row.principalType === "agent" && !row.canRead)
+      .filter(
+        (row) =>
+          row.principalType === "agent" && !recordPermissionRowGrantsStandardTrustExposure(row),
+      )
       .map((row) => row.principalId),
   );
   const readerAgentIds = new Set<string>(
-    readableRows
+    exposedRows
       .filter((row) => row.principalType === "agent")
       .map((row) => row.principalId),
   );
@@ -1554,7 +1873,7 @@ export async function hasStandardTrustAgentReaderOnDatabase(
     ...new Set(
       [
         ...(database.ownerTeamId ? [database.ownerTeamId] : []),
-        ...readableRows
+        ...exposedRows
           .filter((row) => row.principalType === "team")
           .map((row) => row.principalId),
       ].filter(isCanonicalUuid),

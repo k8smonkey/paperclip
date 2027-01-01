@@ -1,6 +1,10 @@
 import { z } from "zod";
 import { AI_PROVIDER_PLUGIN_HARNESSES, aiProviderPluginSlug } from "./ai-provider-plugin.js";
 import {
+  awsAgentCoreConnectionConfigSchema,
+  resolveAwsAgentCoreRegionEndpoints,
+} from "./aws-agentcore.js";
+import {
   microsoftFoundryConnectionConfigSchema,
   parseMicrosoftFoundryProjectEndpoint,
 } from "./microsoft-foundry.js";
@@ -60,6 +64,7 @@ export const aiProviderRoutingSchema = z
       "boundless",
       "youcom-inference",
       "microsoft-foundry",
+      "aws-agentcore",
       "gateway",
       "litellm",
       "local",
@@ -77,6 +82,7 @@ export const aiProviderRoutingSchema = z
       .max(32)
       .optional(),
     foundry: microsoftFoundryConnectionConfigSchema.optional(),
+    awsAgentcore: awsAgentCoreConnectionConfigSchema.optional(),
     pluginKey: z.string().trim().min(1).max(160).optional(),
     harnesses: z.array(z.enum(AI_PROVIDER_PLUGIN_HARNESSES)).min(1).max(8).optional(),
     models: z
@@ -146,6 +152,23 @@ export const aiProviderRoutingSchema = z
       // placeholder. A base URL is required and auth is a bearer API key.
       if (!route.baseUrl || route.auth !== "bearer" || route.protocol !== "chat")
         invalid("DGX LiteLLM requires a base URL and a bearer API key; the wire format is chosen by the agent harness.");
+    }
+    if (route.kind === "aws-agentcore") {
+      if (
+        !route.awsAgentcore ||
+        route.baseUrl ||
+        route.region ||
+        route.auth !== "bearer" ||
+        route.protocol === "bedrock"
+      ) {
+        invalid(
+          "AWS Bedrock & AgentCore requires a valid AWS configuration and bearer runtime auth.",
+        );
+      } else if (!resolveAwsAgentCoreRegionEndpoints(route.awsAgentcore.region)) {
+        invalid("AWS Bedrock & AgentCore requires a valid AWS region.");
+      }
+    } else if (route.awsAgentcore) {
+      invalid("AWS Bedrock & AgentCore settings require kind 'aws-agentcore'.");
     }
     if (route.kind === "plugin") {
       if (!route.pluginKey || route.baseUrl || route.region || route.auth !== "bearer" || route.protocol === "bedrock") {
@@ -246,7 +269,7 @@ export function isAiRoutingCompatible(
       "opencode_local",
       "hermes_local",
     ].includes(harness);
-  if (route.kind === "microsoft-foundry")
+  if (route.kind === "microsoft-foundry" || route.kind === "aws-agentcore")
     return [
       "claude_local",
       "codex_local",
@@ -304,6 +327,16 @@ export function aiRoutingBaseUrl(
       ? `${parsed.accountOrigin}/anthropic`
       : parsed.openAiBaseUrl;
   }
+  if (route.kind === "aws-agentcore") {
+    if (route.baseUrl) return route.baseUrl.replace(/\/+$/, "");
+    const endpoints = route.awsAgentcore
+      ? resolveAwsAgentCoreRegionEndpoints(route.awsAgentcore.region)
+      : null;
+    if (!endpoints) return "";
+    return harness === "claude_local"
+      ? `${endpoints.bedrockRuntimeOrigin}/anthropic`
+      : endpoints.openAiBaseUrl;
+  }
   return (route.baseUrl ?? "").replace(/\/+$/, "");
 }
 
@@ -317,7 +350,9 @@ export function aiRoutingModel(
     (harness !== "opencode_local" &&
       !(
         harness === "pi_local" &&
-        (route.kind === "openrouter" || route.kind === "microsoft-foundry")
+        (route.kind === "openrouter" ||
+          route.kind === "microsoft-foundry" ||
+          route.kind === "aws-agentcore")
       ))
   ) {
     return model;
@@ -342,7 +377,7 @@ export function aiConnectionCatalogSlug(provider: string, routing?: Pick<AiProvi
 
 /** Direct catalog setup presets; legacy gateway links still open their existing setup. */
 export function aiProviderSetupPreset(source: string | null): {
-  provider: "openrouter" | "bedrock" | "boundless" | "youcom-inference" | "microsoft-foundry" | "gateway" | "litellm" | "local" | "google";
+  provider: "openrouter" | "bedrock" | "boundless" | "youcom-inference" | "microsoft-foundry" | "aws-agentcore" | "gateway" | "litellm" | "local" | "google";
   protocol?: AiProviderRouting["protocol"];
   label?: string;
 } | undefined {
@@ -355,7 +390,7 @@ export function aiProviderSetupPreset(source: string | null): {
     case "google-ai":
       return { provider: "google", label: "Antigravity" };
     case "litellm": return { provider: "litellm", label: "DGX LiteLLM" };
-    case "openrouter": case "bedrock": case "boundless": case "youcom-inference": case "microsoft-foundry": case "gateway": case "local": return { provider: source };
+    case "openrouter": case "bedrock": case "boundless": case "youcom-inference": case "microsoft-foundry": case "aws-agentcore": case "gateway": case "local": return { provider: source };
     default: return undefined;
   }
 }

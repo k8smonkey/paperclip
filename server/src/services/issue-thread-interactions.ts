@@ -28,6 +28,8 @@ import {
   findStandardTrustAgentReadersForIssue,
 } from "./low-trust-privacy.js";
 import { LOW_TRUST_REVIEW_PRESET } from "@paperclipai/shared";
+import { cascadeRejectDependentProposals } from "./secret-proposal-interactions.js";
+import { assertCanResolveProposal } from "./secret-proposal-authorization.js";
 import { isUniqueViolation } from "../db-errors.js";
 import { inUuidArray } from "../database-id-filter.js";
 import { assertAgentRunWriteAllowed } from "../agent-run-cancellation.js";
@@ -166,7 +168,7 @@ import {
 } from "@paperclipai/shared";
 import { z } from "zod";
 import { logger } from "../middleware/logger.js";
-import { conflict, forbidden, notFound, unprocessable } from "../errors.js";
+import { conflict, forbidden, HttpError, notFound, unprocessable } from "../errors.js";
 import { getTelemetryClient } from "../telemetry.js";
 import { withTelemetryCompany } from "../telemetry-company-scope.js";
 import {
@@ -1650,6 +1652,68 @@ function linkedSecretProposalId(
     : null;
 }
 
+function toSecretProposalAuthorizationActor(
+  actor: InteractionActor,
+  companyId: string,
+): AuthorizationActor | null {
+  if (actor.authorizationActor) return actor.authorizationActor;
+  if (actor.userId) {
+    return {
+      type: "board",
+      userId: actor.userId,
+      ...(actor.source
+        ? { source: actor.source as AuthorizationActor["source"] }
+        : {}),
+    };
+  }
+  if (actor.agentId) {
+    return {
+      type: "agent",
+      agentId: actor.agentId,
+      companyId,
+      runId: actor.runId ?? null,
+    };
+  }
+  return null;
+}
+
+async function assertLinkedSecretProposalActorAllowed(
+  db: Db,
+  companyId: string,
+  proposal: {
+    kind: string;
+    targetId: string | null;
+    proposedByAgentId: string;
+  },
+  actor: InteractionActor,
+  mode: "resolve" | "withdraw",
+) {
+  if (mode === "withdraw") {
+    const isAgentActor =
+      actor.authorizationActor?.type === "agent" ||
+      (!actor.authorizationActor && Boolean(actor.agentId) && !actor.userId);
+    if (isAgentActor) {
+      const agentId = actor.agentId ?? actor.authorizationActor?.agentId ?? null;
+      if (agentId && proposal.proposedByAgentId === agentId) return;
+      throw forbidden(
+        "Only the proposing agent or an authorized resolver may withdraw a secret proposal interaction",
+      );
+    }
+  }
+  const authActor = toSecretProposalAuthorizationActor(actor, companyId);
+  if (!authActor) {
+    throw forbidden(
+      "Authorized resolver required for secret proposal interaction",
+    );
+  }
+  await assertCanResolveProposal({
+    db,
+    actor: authActor,
+    companyId,
+    proposal,
+  });
+}
+
 async function lockLinkedSecretProposal(
   db: Db,
   interaction: Pick<
@@ -1658,9 +1722,15 @@ async function lockLinkedSecretProposal(
   >,
 ) {
   const proposalId = linkedSecretProposalId(interaction);
-  if (!proposalId) return;
-  await db
-    .select({ id: companySecretProposals.id })
+  if (!proposalId) return null;
+  const [proposal] = await db
+    .select({
+      id: companySecretProposals.id,
+      kind: companySecretProposals.kind,
+      targetId: companySecretProposals.targetId,
+      proposedByAgentId: companySecretProposals.proposedByAgentId,
+      status: companySecretProposals.status,
+    })
     .from(companySecretProposals)
     .where(
       and(
@@ -1670,6 +1740,7 @@ async function lockLinkedSecretProposal(
       ),
     )
     .for("update");
+  return proposal ?? null;
 }
 
 async function resolveLinkedSecretProposal(
@@ -1680,6 +1751,7 @@ async function resolveLinkedSecretProposal(
   >,
   outcome: {
     status: "rejected" | "withdrawn" | "expired";
+    authorizationMode?: "resolve" | "withdraw";
     actor: InteractionActor;
     reason?: string | null;
     now: Date;
@@ -1687,6 +1759,20 @@ async function resolveLinkedSecretProposal(
 ) {
   const proposalId = linkedSecretProposalId(interaction);
   if (!proposalId) return;
+  const existingProposal = await lockLinkedSecretProposal(db, interaction);
+  if (!existingProposal || existingProposal.status !== "pending") {
+    throw conflict("Linked secret proposal is no longer pending");
+  }
+  const authMode =
+    outcome.authorizationMode ??
+    (outcome.status === "withdrawn" ? "withdraw" : "resolve");
+  await assertLinkedSecretProposalActorAllowed(
+    db,
+    interaction.companyId,
+    existingProposal,
+    outcome.actor,
+    authMode,
+  );
   await notifyDeliveryWork(db, DELIVERY_QUEUES.secretProposalExpiry, interaction.companyId);
   const [proposal] = await db
     .update(companySecretProposals)
@@ -1719,6 +1805,12 @@ async function resolveLinkedSecretProposal(
     outcome.actor.agentId ??
     outcome.actor.systemId ??
     "system";
+  await cascadeRejectDependentProposals(db, proposal, outcome.status, {
+    actorType,
+    actorId,
+    resolvedByUserId: outcome.actor.userId ?? null,
+    now: outcome.now,
+  });
   await logActivity(db, {
     companyId: interaction.companyId,
     actorType,
@@ -3196,7 +3288,10 @@ export function issueThreadInteractionService(
         throw notFound("Issue not found");
       }
 
-      await lockLinkedSecretProposal(tx as unknown as Db, args.current);
+      const lockedSecretProposal = await lockLinkedSecretProposal(
+        tx as unknown as Db,
+        args.current,
+      );
 
       const lockedCurrent = await tx
         .select()
@@ -3228,6 +3323,15 @@ export function issueThreadInteractionService(
         lockedCurrent,
         args.actor,
       );
+      if (lockedSecretProposal) {
+        await assertLinkedSecretProposalActorAllowed(
+          tx as unknown as Db,
+          lockedCurrent.companyId,
+          lockedSecretProposal,
+          args.actor,
+          "resolve",
+        );
+      }
 
       const lockedTarget = (hydrateInteraction(lockedCurrent) as RequestConfirmationLikeInteraction).payload.target;
       await assertRequestConfirmationTargetIsCurrent(tx, {
@@ -3737,6 +3841,92 @@ export function issueThreadInteractionService(
     if (args.mutationOptions?.deferConfirmationCommitEffects) args.mutationOptions.deferConfirmationCommitEffects(publish);
     else await publish(db);
     return rejected;
+  }
+
+  async function expirePendingInteractionRows(
+    issue: { id: string; companyId: string },
+    rows: IssueThreadInteractionRow[],
+    actor: InteractionActor,
+    close: { outcome: "issue_closed" | "withdrawn"; reason: string | null; secretProposalReason: string },
+  ): Promise<IssueThreadInteraction[]> {
+    if (rows.length === 0) return [];
+
+    const now = new Date();
+    const expired: IssueThreadInteraction[] = [];
+    for (const row of rows) {
+      // Same ordering as withdrawal: revoke the linked tool action before
+      // resolving the card, inside one transaction. A concurrent gateway
+      // claim (approved -> executing) blocks on the revocation's row lock
+      // and then aborts; if the card was concurrently resolved instead, the
+      // no-row update below rolls the revocation back. A claim that already
+      // committed is in flight and cannot be recalled — the card still
+      // expires and the execution result lands on it via the gateway's
+      // lifecycle reflection.
+      const updated = await db
+        .transaction(async (tx) => {
+          await notifyChatConfirmationResolution(tx, row);
+          if (["ask_user_questions", "request_confirmation"].includes(row.kind)) await notifyChatRunMilestones(tx, row);
+          else await notifyIssueReviewState(tx, row);
+          if (row.kind === "connection_intent") {
+            await tx
+              .delete(toolOauthStates)
+              .where(eq(toolOauthStates.interactionId, row.id));
+          }
+          await resolveLinkedToolActionRequests(tx, row, {
+            status: "expired",
+            fromStatuses: ["pending", "approved"],
+            actor,
+            now,
+          });
+          await resolveLinkedSecretProposal(tx as unknown as Db, row, {
+            status: "expired",
+            actor,
+            reason: close.secretProposalReason,
+            now,
+          });
+          const [resolved] = await tx
+            .update(issueThreadInteractions)
+            .set({
+              status: "expired",
+              result: buildAdministrativeOutcomeResult(row, close.outcome, close.reason),
+              resolvedByAgentId: actor.agentId ?? null,
+              resolvedByUserId: actor.userId ?? null,
+              resolvedAt: now,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(issueThreadInteractions.id, row.id),
+                eq(issueThreadInteractions.status, "pending"),
+              ),
+            )
+            .returning();
+          if (!resolved) throw new InteractionResolvedConcurrentlyError();
+          await enqueueTerminalIssueInteractionChatPublications(
+            tx as unknown as Db,
+            hydrateInteraction(resolved),
+          );
+          return resolved;
+        })
+        .catch((err: unknown) => {
+          if (err instanceof InteractionResolvedConcurrentlyError)
+            return null;
+          if (
+            linkedSecretProposalId(row) &&
+            err instanceof HttpError &&
+            (err.status === 403 || err.status === 409)
+          ) {
+            return null;
+          }
+          throw err;
+        });
+      if (updated) expired.push(hydrateInteraction(updated));
+    }
+    if (expired.length > 0) {
+      await touchIssue(db, issue.id, issue.companyId);
+      await emitResolvedInteractionsTelemetry(db, expired);
+    }
+    return expired;
   }
 
   return {
@@ -5658,8 +5848,10 @@ export function issueThreadInteractionService(
             : {};
         const proposalAlreadyExecuted =
           proposal.status === "approved" &&
-          proposal.appliedBindingConfigPath ===
-            secretProposalPayload.configPath;
+          (proposal.kind === "secret"
+            ? Boolean(proposal.createdSecretId)
+            : proposal.appliedBindingConfigPath ===
+              secretProposalPayload.configPath);
         const executionStatus = proposalAlreadyExecuted
           ? "executed"
           : execution.status;
@@ -5700,6 +5892,17 @@ export function issueThreadInteractionService(
               executionFailed: true,
             },
           });
+          await cascadeRejectDependentProposals(
+            tx as unknown as Db,
+            proposal,
+            "rejected",
+            {
+              actorType: current.resolvedByUserId ? "user" : "system",
+              actorId: current.resolvedByUserId ?? "system",
+              resolvedByUserId: current.resolvedByUserId ?? null,
+              now,
+            },
+          );
         }
         const result =
           current.result &&
@@ -6158,7 +6361,16 @@ export function issueThreadInteractionService(
               assigneeUserId: normalizedData.addresseeUserId, lock: true });
           }
           const [issueRow] = await tx
-            .select({ executionPolicy: issues.executionPolicy, status: issues.status, assigneeAgentId: issues.assigneeAgentId, assigneeUserId: issues.assigneeUserId, conversationAgentId: issues.conversationAgentId, conversationUserId: issues.conversationUserId, identifier: issues.identifier })
+            .select({
+              executionPolicy: issues.executionPolicy,
+              status: issues.status,
+              assigneeAgentId: issues.assigneeAgentId,
+              assigneeUserId: issues.assigneeUserId,
+              conversationAgentId: issues.conversationAgentId,
+              conversationUserId: issues.conversationUserId,
+              identifier: issues.identifier,
+              reviewPolicy: issues.reviewPolicy,
+            })
             .from(issues)
             .where(
               and(
@@ -6386,16 +6598,35 @@ export function issueThreadInteractionService(
             data.kind === "ask_user_questions"
               ? buildSupersededByNewerInteractionResult(row.id)
               : buildSupersededByNewerRequestResult(row.id);
+          const canCrossAgentSupersede =
+            Boolean(actor.agentId) &&
+            issueRow.assigneeAgentId === actor.agentId &&
+            issueRow.reviewPolicy !== "not_creator" &&
+            issueRow.reviewPolicy !== "human_only" &&
+            data.addresseeAgentId == null &&
+            !(data.kind === "request_confirmation" && data.payload.target?.type === "issue_document");
           const siblingCondition = and(
             eq(issueThreadInteractions.companyId, issue.companyId),
             eq(issueThreadInteractions.issueId, issue.id),
             eq(issueThreadInteractions.kind, data.kind),
-            eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+            canCrossAgentSupersede
+              ? or(
+                  eq(issueThreadInteractions.createdByAgentId, actor.agentId),
+                  and(
+                    isNotNull(issueThreadInteractions.createdByAgentId),
+                    eq(issueThreadInteractions.effectiveResolverPolicySource, "requested"),
+                    isNull(issueThreadInteractions.addresseeAgentId),
+                    sql`not (coalesce(${issueThreadInteractions.payload}, '{}'::jsonb) ?| array['toolAction', 'secretProposal', 'connectionAuthorization', 'qualityReview', 'projectGitAuthorization'])`,
+                    sql`coalesce(${issueThreadInteractions.payload}->'target'->>'type', '') <> 'issue_document'`,
+                  ),
+                )
+              : eq(issueThreadInteractions.createdByAgentId, actor.agentId),
             eq(issueThreadInteractions.status, "pending"),
             ne(issueThreadInteractions.id, row.id),
             sql`${issueThreadInteractions.payload}->'qualityReview' IS NULL`,
             sql`not coalesce(${issueThreadInteractions.payload}->'target'->>'type' = 'custom'
-              and ${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review', false)`,
+              and (${issueThreadInteractions.payload}->'target'->>'key' = 'native_completion_review'
+                or ${issueThreadInteractions.payload}->'target'->>'key' like 'permanent-delete:%'), false)`,
           );
           if (data.kind === "request_confirmation") {
             // The issue lock above excludes concurrent interaction creation.
@@ -7924,77 +8155,35 @@ export function issueThreadInteractionService(
             issue.status === "done" ? ne(issueThreadInteractions.kind, "propose_dashboard_changes") : undefined,
           ),
         );
-      if (rows.length === 0) return [];
+      return expirePendingInteractionRows(issue, rows, actor, {
+        outcome: "issue_closed",
+        reason: null,
+        secretProposalReason: "Issue closed before the secret proposal was resolved",
+      });
+    },
 
-      const now = new Date();
-      const expired: IssueThreadInteraction[] = [];
-      for (const row of rows) {
-        // Same ordering as withdrawal: revoke the linked tool action before
-        // resolving the card, inside one transaction. A concurrent gateway
-        // claim (approved -> executing) blocks on the revocation's row lock
-        // and then aborts; if the card was concurrently resolved instead, the
-        // no-row update below rolls the revocation back. A claim that already
-        // committed is in flight and cannot be recalled — the card still
-        // expires and the execution result lands on it via the gateway's
-        // lifecycle reflection.
-        const updated = await db
-          .transaction(async (tx) => {
-            await notifyChatConfirmationResolution(tx, row);
-            if (["ask_user_questions", "request_confirmation"].includes(row.kind)) await notifyChatRunMilestones(tx, row);
-            else await notifyIssueReviewState(tx, row);
-            if (row.kind === "connection_intent") {
-              await tx
-                .delete(toolOauthStates)
-                .where(eq(toolOauthStates.interactionId, row.id));
-            }
-            await resolveLinkedToolActionRequests(tx, row, {
-              status: "expired",
-              fromStatuses: ["pending", "approved"],
-              actor,
-              now,
-            });
-            await resolveLinkedSecretProposal(tx as unknown as Db, row, {
-              status: "expired",
-              actor,
-              reason: "Issue closed before the secret proposal was resolved",
-              now,
-            });
-            const [resolved] = await tx
-              .update(issueThreadInteractions)
-              .set({
-                status: "expired",
-                result: buildAdministrativeOutcomeResult(row, "issue_closed"),
-                resolvedByAgentId: actor.agentId ?? null,
-                resolvedByUserId: actor.userId ?? null,
-                resolvedAt: now,
-                updatedAt: now,
-              })
-              .where(
-                and(
-                  eq(issueThreadInteractions.id, row.id),
-                  eq(issueThreadInteractions.status, "pending"),
-                ),
-              )
-              .returning();
-            if (!resolved) throw new InteractionResolvedConcurrentlyError();
-            await enqueueTerminalIssueInteractionChatPublications(
-              tx as unknown as Db,
-              hydrateInteraction(resolved),
-            );
-            return resolved;
-          })
-          .catch((err: unknown) => {
-            if (err instanceof InteractionResolvedConcurrentlyError)
-              return null;
-            throw err;
-          });
-        if (updated) expired.push(hydrateInteraction(updated));
-      }
-      if (expired.length > 0) {
-        await touchIssue(db, issue.id, issue.companyId);
-        await emitResolvedInteractionsTelemetry(db, expired);
-      }
-      return expired;
+    expirePendingInteractionsForUndoneMessage: async (
+      issue: { id: string; companyId: string },
+      interactionIds: string[],
+      actor: InteractionActor,
+    ) => {
+      if (interactionIds.length === 0) return [];
+      const rows = await db
+        .select()
+        .from(issueThreadInteractions)
+        .where(
+          and(
+            eq(issueThreadInteractions.companyId, issue.companyId),
+            eq(issueThreadInteractions.issueId, issue.id),
+            eq(issueThreadInteractions.status, "pending"),
+            inUuidArray(issueThreadInteractions.id, interactionIds),
+          ),
+        );
+      return expirePendingInteractionRows(issue, rows, actor, {
+        outcome: "withdrawn",
+        reason: "The message was undone",
+        secretProposalReason: "The message was undone before the secret proposal was resolved",
+      });
     },
 
     withdrawInteraction: async (
@@ -8391,6 +8580,7 @@ export function issueThreadInteractionService(
         });
         await resolveLinkedSecretProposal(tx as unknown as Db, current, {
           status: "withdrawn",
+          authorizationMode: "resolve",
           actor,
           reason: reason ?? "Skipped from the task composer",
           now,
